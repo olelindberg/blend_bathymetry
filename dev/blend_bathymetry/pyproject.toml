@@ -1,0 +1,11 @@
+[project]
+name = "blend-bathymetry"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "argparse>=1.4.0",
+    "rasterio>=1.4.3",
+    "scipy>=1.16.3",
+]

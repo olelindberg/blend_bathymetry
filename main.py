@@ -52,52 +52,58 @@ def main(ddm_path, emodnet_path, out_path, buffer_cells, smooth_sigma):
     print("🔍 Preparing data...")
     ddm = np.ma.masked_array(ddm, np.isnan(ddm) | (ddm==nodata))
     emod = np.ma.masked_array(emod, np.isnan(emod) | (emod==nodata))
-    
     emod = -emod
 
     # ------------------------------
-    # 1. Compute vertical offset bias
+    # Build signed-distance weight
     # ------------------------------
-    overlap_mask = ~ddm.mask & ~emod.mask
+    # ddm_mask: True where DDM has data
+    ddm_mask  = ~ddm.mask
+    emod_mask = ~emod.mask  # after bias correction
 
-    if overlap_mask.sum() == 0:
-        raise RuntimeError("No overlapping data; cannot compute vertical bias")
+    # Distance to the *other* class
+    dist_inside  = distance_transform_edt(~ddm_mask)  # >0 inside DDM, 0 outside
+    dist_outside = distance_transform_edt(ddm_mask)   # 0 inside, >0 outside
 
-    # Bias estimate
-    bias = np.mean(ddm[overlap_mask] - emod[overlap_mask])
-    print(f"📏 Estimated vertical bias (DDM - EMOD): {bias:.3f} m")
+    # Signed distance: positive inside, negative outside
+    signed = dist_inside - dist_outside
 
-    # Apply bias correction: put EMOD into DVR90-like frame
-    emod = emod + bias
+    # Map signed distance to [0,1] with a cosine ramp over ±buffer_cells
+    # s <= -B  -> w=0   (pure EMOD outside)
+    # s >= +B  -> w=1   (pure DDM inside)
+    t = np.clip((signed + buffer_cells) / (2.0 * buffer_cells), 0.0, 1.0)
+    w = 0.5 - 0.5 * np.cos(np.pi * t)  # smoothstep-like (cosine)
 
-    # --- Distance transform mask ---
-    # ddm_mask = True where DDM available
-    print("🔍 Computing distance transform...")
-    ddm_mask = ~ddm.mask
+    # ------------------------------
+    # Blend ONLY where both are valid
+    # ------------------------------
+    both = ddm_mask & emod_mask
+    only_ddm  = ddm_mask & ~emod_mask
+    only_emod = emod_mask & ~ddm_mask
 
-    # Distance from DDM interior to exterior
-    print("   - Distance from DDM interior to exterior...")
-    dist = distance_transform_edt(~ddm_mask)
+    merged = np.empty_like(ddm.filled(np.nan), dtype=np.float64)
+    merged[both]      = w[both] * ddm.data[both] + (1.0 - w[both]) * emod.data[both]
+    merged[only_ddm]  = ddm.data[only_ddm]
+    merged[only_emod] = emod.data[only_emod]
 
-    # Compute weights
-    print("   - Computing blending weights...")
-    w = cosine_taper(dist, buffer_cells)
-
-    # --- Blend ---
-    print("🔍 Merging datasets...")
-    merged = w * ddm.filled(0) + (1 - w) * emod.filled(0)
-
-    # --- Slight smoothing only in seam region ---
-    print("🔍 Smoothing seam region...")
-    seam = (w > 0) & (w < 1)
+    # Optional: light smoothing only across the seam band
+    seam = (t > 0.0) & (t < 1.0)
     merged_smoothed = merged.copy()
     merged_smoothed[seam] = gaussian_filter(merged, sigma=smooth_sigma)[seam]
+
+    # Enforce ocean-negative convention (no tiny positive “islands”)
+#    merged_smoothed = np.minimum(merged_smoothed, 0.0)
+
 
     # --- Write output ---
     print(f"📤 Writing output to {out_path}...")
     profile.update(dtype='float32', nodata=nodata, compress='deflate')
     with rasterio.open(out_path, 'w', **profile) as ds:
         ds.write(merged_smoothed.astype('float32'), 1)
+
+#    with rasterio.open("/home/ole/tmp/dist.tif", 'w', **profile) as ds:
+#        ds.write(dist.astype('float32'), 1)
+
 
     print(f"✅ Wrote seamless merged bathymetry → {out_path}")
 
@@ -106,7 +112,7 @@ if __name__ == "__main__":
     parser.add_argument("--ddm", required=True, help="DDM50 raster (GeoTIFF)")
     parser.add_argument("--emod", required=True, help="EMODnet raster (GeoTIFF)")
     parser.add_argument("--out", required=True, help="Output raster path (GeoTIFF)")
-    parser.add_argument("--buffer", type=int, default=30, help="Blend width in grid cells")
+    parser.add_argument("--buffer", type=int, default=200, help="Blend width in grid cells")
     parser.add_argument("--sigma", type=float, default=2.0, help="Gaussian smoothing sigma")
     args = parser.parse_args()
 
